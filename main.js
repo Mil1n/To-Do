@@ -1,366 +1,551 @@
-import { renderApp, renderCategories, showUndo } from './render.js';
+import { dayKey, parseInput, resolveDue, shiftMonth } from './planner.js';
 import {
-  downloadTasks,
-  loadAccent,
-  loadCategories,
-  loadTasks,
-  loadTheme,
-  readTasksFile,
-  saveAccent,
-  saveCategories,
-  saveTasks,
-  saveTheme,
-} from './storage.js';
-import {
-  FILTERS,
-  SORTS,
-  addTask,
-  clearCompletedTasks,
-  deleteManyTasks,
-  deleteTask,
-  moveTask,
-  toggleTask,
-  updateManyTasks,
-  updateTask,
+  addCategory, addTask, archiveCompleted, completeMany, deleteManyTasks, moveTask, sanitizeData, toggleTask, updateTask,
 } from './tasks.js';
+import { Workspace, read, write } from './storage.js';
+import { $, choices, fields, preview, render } from './render.js';
+import { setupFocus } from './focus.js';
+import { icon } from './icons.js';
 
-const elements = {
-  form: document.querySelector('#task-form'),
-  input: document.querySelector('#task-input'),
-  categorySelect: document.querySelector('#category-select'),
-  prioritySelect: document.querySelector('#priority-select'),
-  deadlineInput: document.querySelector('#deadline-input'),
-  repeatSelect: document.querySelector('#repeat-select'),
-  searchInput: document.querySelector('#search-input'),
-  categoryForm: document.querySelector('#category-form'),
-  newCategoryInput: document.querySelector('#new-category-input'),
-  accentInput: document.querySelector('#accent-input'),
-  list: document.querySelector('#task-list'),
-  template: document.querySelector('#task-template'),
-  emptyState: document.querySelector('#empty-state'),
-  totalCount: document.querySelector('#total-count'),
-  doneCount: document.querySelector('#done-count'),
-  activeCount: document.querySelector('#active-count'),
-  todayCount: document.querySelector('#today-count'),
-  overdueCount: document.querySelector('#overdue-count'),
-  progressBar: document.querySelector('#progress-bar'),
-  progressText: document.querySelector('#progress-text'),
-  clearDoneButton: document.querySelector('#clear-done'),
-  bulkCompleteButton: document.querySelector('#bulk-complete'),
-  bulkDeleteButton: document.querySelector('#bulk-delete'),
-  filterButtons: document.querySelectorAll('.filter-button'),
-  sortSelect: document.querySelector('#sort-select'),
-  themeToggle: document.querySelector('#theme-toggle'),
-  exportButton: document.querySelector('#export-json'),
-  importInput: document.querySelector('#import-json'),
-  editDialog: document.querySelector('#edit-dialog'),
-  editForm: document.querySelector('#edit-form'),
-  editTitle: document.querySelector('#edit-title'),
-  editCategory: document.querySelector('#edit-category'),
-  editPriority: document.querySelector('#edit-priority'),
-  editDeadline: document.querySelector('#edit-deadline'),
-  editRepeat: document.querySelector('#edit-repeat'),
-  cancelEdit: document.querySelector('#cancel-edit'),
-  completedToday: document.querySelector('#completed-today'),
-  completedWeek: document.querySelector('#completed-week'),
-  bestCategory: document.querySelector('#best-category'),
-  offlineStatus: document.querySelector('#offline-status'),
-  updateApp: document.querySelector('#update-app'),
-  undoToast: document.querySelector('#undo-toast'),
-  undoText: document.querySelector('#undo-text'),
-  undoButton: document.querySelector('#undo-button'),
-  undoTimer: null,
+const ui = {
+  today: dayKey(), day: dayKey(), view: 'all', category: '', period: 7, filter: 'all',
+  sort: read('todo.v4.sort', 'manual'), query: '', selecting: false, selected: new Set(), open: new Set(),
 };
-
-let state = {
-  categories: loadCategories(),
-  tasks: [],
-  filter: FILTERS.all,
-  sort: SORTS.manual,
-  query: '',
-  editingId: null,
-  selectedIds: new Set(),
-  draggedId: null,
-  lastSnapshot: null,
-};
-
-state.tasks = loadTasks(state.categories);
-
-function snapshot() {
-  state.lastSnapshot = {
-    tasks: structuredClone(state.tasks),
-    selectedIds: new Set(state.selectedIds),
-  };
+const settings = read('todo.v4.preferences', {
+  dark: localStorage.getItem('todo.theme.v1') === 'dark',
+  accent: localStorage.getItem('todo.accent.v1') || '#6254d9',
+  smart: true,
+});
+let undo = null;
+let toastTimer;
+let editing = null;
+let dragging = null;
+let store;
+try {
+  store = new Workspace(replaced, accountStatus);
+} catch (error) {
+  alert('Сохранённые данные не удалось прочитать. Они остались без изменений. ' + error.message);
+  throw error;
 }
 
-function restoreSnapshot() {
-  if (!state.lastSnapshot) {
-    return;
-  }
-
-  state.tasks = state.lastSnapshot.tasks;
-  state.selectedIds = state.lastSnapshot.selectedIds;
-  state.lastSnapshot = null;
-  elements.undoToast.hidden = true;
-  persistAndRender();
-}
-
-function persistAndRender() {
-  saveTasks(state.tasks);
-  render();
-}
-
-function render() {
-  renderCategories(elements, state.categories);
-  renderApp(state, elements, {
-    onToggleTask: (id) => {
-      snapshot();
-      state.tasks = toggleTask(state.tasks, id);
-      persistAndRender();
-    },
-    onSelectTask: (id) => {
-      if (state.selectedIds.has(id)) {
-        state.selectedIds.delete(id);
-      } else {
-        state.selectedIds.add(id);
-      }
-      render();
-    },
-    onEditTask: openEditDialog,
-    onDeleteTask: removeTaskWithUndo,
-    onDragStart: (event, id) => {
-      state.draggedId = id;
-      event.dataTransfer.effectAllowed = 'move';
-    },
-    onDragOver: (event) => {
-      event.preventDefault();
-    },
-    onDrop: (event, targetId) => {
-      event.preventDefault();
-      if (!state.draggedId) {
-        return;
-      }
-      snapshot();
-      state.tasks = moveTask(state.tasks, state.draggedId, targetId);
-      state.sort = SORTS.manual;
-      state.draggedId = null;
-      persistAndRender();
-    },
+for (const el of document.querySelectorAll('[data-icon]')) el.innerHTML = icon(el.dataset.icon);
+for (const dialog of document.querySelectorAll('dialog')) {
+  const close = document.createElement('button');
+  close.className = 'icon close';
+  close.type = 'button';
+  close.setAttribute('aria-label', 'Закрыть');
+  close.innerHTML = icon('close');
+  close.onclick = () => dialog.close();
+  dialog.prepend(close);
+  dialog.addEventListener('click', event => {
+    if (event.target !== dialog) return;
+    const r = dialog.getBoundingClientRect();
+    if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) dialog.close();
   });
 }
 
-function applyTheme(theme) {
-  document.documentElement.dataset.theme = theme;
-  elements.themeToggle.textContent = theme === 'dark' ? '☀️' : '🌙';
-  elements.themeToggle.setAttribute('aria-label', theme === 'dark' ? 'Включить светлую тему' : 'Включить тёмную тему');
-  saveTheme(theme);
+$('new-fields').innerHTML = fields('new-');
+$('edit-fields').innerHTML = fields('edit-');
+$('sort-select').value = ui.sort;
+$('smart').checked = settings.smart;
+
+function message(text, reversible = false) {
+  const host = document.querySelector('dialog[open]') || document.body;
+  host.append($('toast'));
+  $('message').textContent = text;
+  $('undo').hidden = !reversible;
+  $('toast').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $('toast').hidden = true; }, reversible ? 6500 : 5500);
+}
+$('dismiss').onclick = () => { $('toast').hidden = true; };
+
+function repaint() {
+  render(store.data, ui);
+  const old = $('new-category').value;
+  $('new-category').innerHTML = choices(store.data.categories);
+  if (store.data.categories.includes(old)) $('new-category').value = old;
 }
 
-function applyAccent(color) {
-  document.documentElement.style.setProperty('--primary', color);
-  elements.accentInput.value = color;
-  saveAccent(color);
+function resetSelection() {
+  ui.selected.clear();
+  ui.selecting = false;
 }
 
-function removeTaskWithUndo(id) {
-  const taskToDelete = state.tasks.find((task) => task.id === id);
+function navigate(view, category = '') {
+  Object.assign(ui, { view, category, query: '', filter: 'all' });
+  resetSelection();
+  $('search-input').value = '';
+  menu(false);
+  repaint();
+  $('new-category').value = category || store.data.categories[0];
+  $('new-deadline').value = view === 'calendar' ? ui.day : '';
+  window.scrollTo(0, 0);
+}
 
-  if (!taskToDelete) {
-    return;
+function replaced(background = false) {
+  undo = null;
+  $('toast').hidden = true;
+  resetSelection();
+  if (background) {
+    repaint();
+  } else {
+    ui.open.clear();
+    $('edit').close();
+    navigate('all');
+    resetForm();
   }
-
-  snapshot();
-  state.tasks = deleteTask(state.tasks, id);
-  state.selectedIds.delete(id);
-  persistAndRender();
-  showUndo(elements, `Задача «${taskToDelete.title}» удалена.`, restoreSnapshot);
+  accountStatus();
 }
 
-function openEditDialog(task) {
-  state.editingId = task.id;
-  elements.editTitle.value = task.title;
-  elements.editCategory.value = task.category;
-  elements.editPriority.value = task.priority;
-  elements.editDeadline.value = task.deadline;
-  elements.editRepeat.value = task.repeat;
-  elements.editDialog.showModal();
-  elements.editTitle.focus();
-}
-
-function resetForm() {
-  elements.form.reset();
-  elements.prioritySelect.value = 'medium';
-  elements.repeatSelect.value = 'none';
-  elements.input.focus();
-}
-
-elements.form.addEventListener('submit', (event) => {
-  event.preventDefault();
-
-  const title = elements.input.value.trim();
-
-  if (!title) {
-    elements.input.focus();
-    return;
-  }
-
-  snapshot();
-  state.tasks = addTask(state.tasks, {
-    title,
-    category: elements.categorySelect.value,
-    priority: elements.prioritySelect.value,
-    deadline: elements.deadlineInput.value,
-    repeat: elements.repeatSelect.value,
-  });
-  resetForm();
-  persistAndRender();
-});
-
-elements.categoryForm.addEventListener('submit', (event) => {
-  event.preventDefault();
-
-  const category = elements.newCategoryInput.value.trim();
-
-  if (!category || state.categories.includes(category)) {
-    elements.newCategoryInput.value = '';
-    return;
-  }
-
-  state.categories = [...state.categories, category];
-  saveCategories(state.categories);
-  elements.newCategoryInput.value = '';
-  render();
-});
-
-elements.searchInput.addEventListener('input', () => {
-  state.query = elements.searchInput.value;
-  render();
-});
-
-elements.accentInput.addEventListener('input', () => applyAccent(elements.accentInput.value));
-
-elements.filterButtons.forEach((button) => {
-  button.addEventListener('click', () => {
-    state.filter = button.dataset.filter;
-    render();
-  });
-});
-
-elements.sortSelect.addEventListener('change', () => {
-  state.sort = elements.sortSelect.value;
-  render();
-});
-
-elements.bulkCompleteButton.addEventListener('click', () => {
-  snapshot();
-  state.tasks = updateManyTasks(state.tasks, state.selectedIds, {
-    completed: true,
-    completedAt: new Date().toISOString(),
-  });
-  state.selectedIds.clear();
-  persistAndRender();
-  showUndo(elements, 'Выбранные задачи отмечены выполненными.', restoreSnapshot);
-});
-
-elements.bulkDeleteButton.addEventListener('click', () => {
-  snapshot();
-  const count = state.selectedIds.size;
-  state.tasks = deleteManyTasks(state.tasks, state.selectedIds);
-  state.selectedIds.clear();
-  persistAndRender();
-  showUndo(elements, `Удалено задач: ${count}.`, restoreSnapshot);
-});
-
-elements.clearDoneButton.addEventListener('click', () => {
-  snapshot();
-  state.tasks = clearCompletedTasks(state.tasks);
-  state.selectedIds.clear();
-  persistAndRender();
-  showUndo(elements, 'Выполненные задачи удалены.', restoreSnapshot);
-});
-
-elements.themeToggle.addEventListener('click', () => {
-  const nextTheme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-  applyTheme(nextTheme);
-});
-
-elements.exportButton.addEventListener('click', () => downloadTasks(state.tasks));
-
-elements.importInput.addEventListener('change', async () => {
-  const [file] = elements.importInput.files;
-
-  if (!file) {
-    return;
-  }
-
+function change(label, operation) {
+  const data = structuredClone(store.data);
+  const before = store.data;
   try {
-    snapshot();
-    state.tasks = await readTasksFile(file, state.categories);
-    state.selectedIds.clear();
-    persistAndRender();
-  } finally {
-    elements.importInput.value = '';
+    operation(data);
+    store.save(data);
+    undo = before;
+  } catch (error) {
+    repaint();
+    message('Не удалось сохранить. ' + error.message);
+    return false;
   }
-});
-
-elements.editForm.addEventListener('submit', (event) => {
-  event.preventDefault();
-
-  snapshot();
-  state.tasks = updateTask(state.tasks, state.editingId, {
-    title: elements.editTitle.value,
-    category: elements.editCategory.value,
-    priority: elements.editPriority.value,
-    deadline: elements.editDeadline.value,
-    repeat: elements.editRepeat.value,
-  });
-  elements.editDialog.close();
-  state.editingId = null;
-  persistAndRender();
-});
-
-elements.cancelEdit.addEventListener('click', () => {
-  elements.editDialog.close();
-  state.editingId = null;
-});
-
-document.addEventListener('keydown', (event) => {
-  if (event.key === '/' && document.activeElement !== elements.input) {
-    event.preventDefault();
-    elements.input.focus();
-  }
-
-  if (event.key === 'Escape') {
-    elements.input.value = '';
-    elements.searchInput.value = '';
-    state.query = '';
-    render();
-  }
-
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
-    event.preventDefault();
-    restoreSnapshot();
-  }
-});
-
-function updateOnlineStatus() {
-  elements.offlineStatus.hidden = navigator.onLine;
+  resetSelection();
+  animateChanges(before);
+  message(label, true);
+  return true;
 }
 
-window.addEventListener('online', updateOnlineStatus);
-window.addEventListener('offline', updateOnlineStatus);
+// Keep the DOM update synchronous so rapid clicks and undo always see current data.
+function animateChanges(before) {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return repaint();
+  const old = new Map(before.tasks.map(task => [task.id, task.completed]));
+  const rows = new Map([...list.children].map(row => [row.dataset.id, { row, rect: row.getBoundingClientRect() }]));
+  repaint();
+  for (const row of list.children) {
+    const id = row.dataset.id;
+    const rect = rows.get(id)?.rect;
+    rows.delete(id);
+    const offset = rect ? rect.top - row.getBoundingClientRect().top : 10;
+    if (offset) {
+      row.animate([
+        { transform: 'translateY(' + offset + 'px)', opacity: rect ? 1 : 0 },
+        { transform: 'none', opacity: 1 },
+      ], { duration: 200, easing: 'ease-out' });
+    }
+    if (!old.get(id) && row.classList.contains('done')) {
+      row.querySelector('.task-checkbox')?.animate(
+        [{ transform: 'scale(.7)' }, { transform: 'scale(1.25)' }, { transform: 'none' }], 260,
+      );
+    }
+  }
+  for (const { row, rect } of rows.values()) {
+    if (rect.bottom < 0 || rect.top > innerHeight) continue;
+    const ghost = document.createElement('div');
+    ghost.className = 'leaving ' + row.className;
+    ghost.inert = true;
+    ghost.setAttribute('aria-hidden', 'true');
+    ghost.style.top = rect.top + 'px';
+    ghost.style.left = rect.left + 'px';
+    ghost.style.width = rect.width + 'px';
+    ghost.append(...row.childNodes);
+    document.body.append(ghost);
+    ghost.animate([{ opacity: 1 }, { opacity: 0, transform: 'translateX(15px)' }],
+      { duration: 150, easing: 'ease-out' }).onfinish = () => ghost.remove();
+  }
+}
+
+function revert() {
+  if (!undo) return;
+  store.save(undo);
+  undo = null;
+  resetSelection();
+  repaint();
+  message('Действие отменено');
+}
+$('undo').onclick = revert;
+
+function menu(open) {
+  $('sidebar').classList.toggle('open', open);
+  $('shade').hidden = !open;
+  $('menu').setAttribute('aria-expanded', open);
+  if (open) $('hide-menu').focus();
+}
+$('menu').onclick = () => menu(true);
+$('hide-menu').onclick = $('shade').onclick = () => menu(false);
+$('views').onclick = event => {
+  const target = event.target.closest('[data-view]');
+  if (target) navigate(target.dataset.view);
+};
+$('categories').onclick = event => {
+  const target = event.target.closest('[data-category]');
+  if (target) navigate('category', store.data.categories[target.dataset.category]);
+};
+$('add-category').onclick = () => {
+  menu(false);
+  $('category-name').value = '';
+  $('category').showModal();
+};
+$('category-form').onsubmit = event => {
+  event.preventDefault();
+  let category;
+  if (change('Категория добавлена', data => { category = addCategory(data, $('category-name').value); })) {
+    $('category').close();
+    navigate('category', category);
+    message('Категория добавлена', true);
+    $('task-input').focus();
+  }
+};
+
+const keys = ['category', 'priority', 'deadline', 'time', 'repeat'];
+function setFields(prefix, values) {
+  for (const key of keys) $(prefix + key).value = values[key] || '';
+}
+function getFields(prefix) {
+  return Object.fromEntries(keys.map(key => [key, $(prefix + key).value]));
+}
+function resetForm() {
+  setFields('new-', {
+    category: ui.category || store.data.categories[0], priority: 'medium', repeat: 'none',
+    deadline: ui.view === 'calendar' ? ui.day : '',
+  });
+  $('task-input').value = '';
+  $('parsed').hidden = true;
+}
+function parse() {
+  const title = $('task-input').value.trim();
+  return $('smart').checked ? parseInput(title, ui.today) : { title };
+}
+function showParsed() {
+  const text = preview(parse());
+  $('parsed').textContent = text;
+  $('parsed').hidden = !text;
+}
+$('task-input').oninput = showParsed;
+$('smart').onchange = () => {
+  settings.smart = $('smart').checked;
+  write('todo.v4.preferences', settings);
+  showParsed();
+};
+$('details').onclick = () => {
+  $('parameters').hidden = !$('parameters').hidden;
+  $('details').setAttribute('aria-expanded', !$('parameters').hidden);
+};
+$('task-form').onsubmit = event => {
+  event.preventDefault();
+  const values = { ...getFields('new-'), ...parse() };
+  if (!values.title) return;
+  values.deadline = resolveDue(values);
+  values.planned = ui.view === 'myDay' ? ui.today : '';
+  values.pinned = ui.view === 'pinned';
+  if (!change('Задача добавлена', data => {
+    values.category = addCategory(data, values.category);
+    data.tasks = addTask(data.tasks, values);
+  })) return;
+  if (ui.view === 'calendar' && values.deadline) ui.day = values.deadline;
+  if (['completed', 'overdue'].includes(ui.view) || (ui.view === 'calendar' && !values.deadline)) navigate('all');
+  else navigate(ui.view, ui.category ? values.category : '');
+  resetForm();
+  $('task-input').focus();
+};
+
+$('search-input').oninput = event => {
+  ui.query = event.target.value;
+  resetSelection();
+  repaint();
+};
+$('sort-select').onchange = event => {
+  ui.sort = event.target.value;
+  write('todo.v4.sort', ui.sort);
+  repaint();
+};
+$('filters').onclick = event => {
+  if (!event.target.dataset.filter) return;
+  ui.filter = event.target.dataset.filter;
+  resetSelection();
+  repaint();
+};
+$('calendar').onclick = event => {
+  const b = event.target.closest('button');
+  if (!b) return;
+  ui.day = b.dataset.day || shiftMonth(ui.day, Number(b.dataset.move));
+  $('new-deadline').value = ui.day;
+  resetSelection();
+  repaint();
+};
+$('analytics').onclick = event => {
+  if (event.target.dataset.days) {
+    ui.period = Number(event.target.dataset.days);
+    repaint();
+  }
+};
+
+function stepField(step = { title: '', completed: false }) {
+  const row = document.createElement('div');
+  row.className = 'row';
+  row.innerHTML = '<input type="checkbox" aria-label="Готово"><input type="text" aria-label="Подзадача" placeholder="Подзадача" maxlength="160">' +
+    '<button type="button" class="icon" aria-label="Убрать подзадачу">' + icon('close', 16) + '</button>';
+  row.children[0].checked = step.completed;
+  row.children[1].value = step.title;
+  row.children[2].onclick = () => row.remove();
+  $('steps').append(row);
+  return row.children[1];
+}
+$('new-step').onclick = () => stepField().focus();
+function edit(task) {
+  editing = task.id;
+  $('edit-category').innerHTML = choices(store.data.categories);
+  setFields('edit-', task);
+  $('edit-title').value = task.title;
+  $('edit-notes').value = task.notes;
+  $('edit-pinned').checked = task.pinned;
+  $('edit-planned').checked = task.planned === ui.today;
+  $('steps').replaceChildren();
+  task.subtasks.forEach(stepField);
+  $('edit').showModal();
+}
+$('edit-form').onsubmit = event => {
+  event.preventDefault();
+  const values = getFields('edit-');
+  values.title = $('edit-title').value.trim();
+  if (!values.title) return message('Введите название задачи.');
+  values.notes = $('edit-notes').value.trim();
+  values.deadline = resolveDue(values);
+  values.pinned = $('edit-pinned').checked;
+  values.planned = $('edit-planned').checked ? ui.today : '';
+  values.subtasks = [...$('steps').children].map(row => ({
+    title: row.children[1].value.trim(), completed: row.children[0].checked,
+  })).filter(item => item.title);
+  $('edit').close();
+  change('Задача изменена', data => { data.tasks = updateTask(data.tasks, editing, values); });
+};
+$('delete-task').onclick = () => {
+  $('edit').close();
+  change('Задача удалена', data => { data.tasks = deleteManyTasks(data.tasks, [editing]); });
+};
+
+const list = $('task-list');
+const taskFor = el => store.data.tasks.find(t => t.id === el.closest('li')?.dataset.id);
+list.onclick = event => {
+  const action = event.target.closest('button')?.dataset.action;
+  if (!action) return;
+  const task = taskFor(event.target);
+  if (action === 'edit') edit(task);
+  if (action === 'expand') {
+    if (ui.open.has(task.id)) ui.open.delete(task.id);
+    else ui.open.add(task.id);
+    repaint();
+  }
+  if (action === 'pin' || action === 'day') {
+    const patch = action === 'pin' ? { pinned: !task.pinned } : { planned: task.planned === ui.today ? '' : ui.today };
+    change('Задача обновлена', data => { data.tasks = updateTask(data.tasks, task.id, patch); });
+  }
+};
+list.onchange = event => {
+  const input = event.target;
+  const task = taskFor(input);
+  if (input.classList.contains('bulk-check')) {
+    if (input.checked) ui.selected.add(task.id);
+    else ui.selected.delete(task.id);
+    repaint();
+  } else if (input.hasAttribute('data-step')) {
+    change('Подзадача обновлена', data => {
+      data.tasks.find(t => t.id === task.id).subtasks[input.dataset.step].completed = input.checked;
+    });
+  } else {
+    change(task.completed ? 'Задача возвращена' : 'Задача выполнена', data => {
+      data.tasks = toggleTask(data.tasks, task.id);
+    });
+  }
+};
+list.ondragstart = event => {
+  const task = taskFor(event.target);
+  if (!task || ui.sort !== 'manual' || ui.selecting) return event.preventDefault();
+  dragging = task.id;
+  event.dataTransfer.setData('text/plain', dragging);
+};
+list.ondragover = event => { if (dragging) event.preventDefault(); };
+list.ondragend = () => { dragging = null; };
+list.ondrop = event => {
+  event.preventDefault();
+  const target = taskFor(event.target);
+  if (!target || !dragging || target.id === dragging) return;
+  if (target.pinned !== store.data.tasks.find(t => t.id === dragging)?.pinned) {
+    return message('Закреплённые задачи перемещаются отдельно.');
+  }
+  change('Порядок изменён', data => { data.tasks = moveTask(data.tasks, dragging, target.id); });
+  dragging = null;
+};
+$('select').onclick = $('finish-select').onclick = () => {
+  ui.selecting = !ui.selecting;
+  ui.selected.clear();
+  repaint();
+};
+$('bulk-complete').onclick = () => change('Задачи выполнены', data => {
+  data.tasks = completeMany(data.tasks, ui.selected);
+});
+$('bulk-delete').onclick = () => change('Задачи удалены', data => {
+  data.tasks = deleteManyTasks(data.tasks, ui.selected);
+});
+$('clear-done').onclick = () => change('Список очищен. История сохранена.', data => {
+  Object.assign(data, archiveCompleted(data.tasks, data.history));
+});
+
+function theme() {
+  const root = document.documentElement;
+  root.dataset.theme = settings.dark ? 'dark' : 'light';
+  if (!/^#[a-f0-9]{6}$/i.test(settings.accent)) settings.accent = '#6254d9';
+  const rgb = settings.accent.slice(1).match(/../g).map(pair => parseInt(pair, 16) / 255);
+  const [r, g, b] = rgb.map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  root.style.setProperty('--on-brand', luminance > 0.179 ? '#101122' : '#fff');
+  root.style.setProperty('--brand', settings.accent);
+  root.style.setProperty('--primary', settings.dark ? 'color-mix(in srgb, var(--brand) 44%, #efedff)'
+    : luminance > 0.2 ? 'color-mix(in srgb, var(--brand) 40%, #191638)' : 'var(--brand)');
+  $('accent-input').value = settings.accent;
+  $('theme-toggle').innerHTML = icon(settings.dark ? 'sun' : 'moon');
+  write('todo.v4.preferences', settings);
+}
+$('theme-toggle').onclick = () => { settings.dark = !settings.dark; theme(); };
+$('accent-input').oninput = event => { settings.accent = event.target.value; theme(); };
+$('settings-button').onclick = () => { menu(false); $('settings').showModal(); };
+
+function backup() {
+  const blob = new Blob([JSON.stringify(store.data, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'todo-' + ui.today + '.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+$('export').onclick = $('backup').onclick = backup;
+$('import').onclick = () => $('import-file').click();
+$('import-file').onchange = async event => {
+  const [file] = event.target.files;
+  event.target.value = '';
+  if (!file) return;
+  try {
+    const data = sanitizeData(JSON.parse(await file.text()));
+    if (!confirm('Заменить текущий список и историю? Задач в файле — ' + data.tasks.length + '.')) return;
+    $('settings').close();
+    if (change('Задачи импортированы', draft => Object.assign(draft, data))) navigate('all');
+  } catch (error) {
+    message('Импорт не удался. ' + error.message);
+  }
+};
+
+function accountStatus() {
+  const name = store.account?.name;
+  $('profile').textContent = name || 'Гость';
+  $('status').textContent = store.status;
+  $('account-state').textContent = (name ? name + ' · ' : '') + store.status;
+  $('session').hidden = !name;
+  $('register').hidden = $('copy-option').hidden = !!name;
+  $('conflict').hidden = !store.conflict;
+  $('login').readOnly = !!name;
+  if (name) $('login').value = name;
+  $('auth').hidden = !!name && !store.reauth;
+}
+$('account-button').onclick = () => {
+  menu(false);
+  accountStatus();
+  $('account').showModal();
+};
+async function accountAction(operation) {
+  const buttons = $('account').querySelectorAll('button:not(.close)');
+  buttons.forEach(b => { b.disabled = true; });
+  try {
+    await operation();
+    accountStatus();
+  } catch (error) {
+    message(error.message);
+  } finally {
+    buttons.forEach(b => { b.disabled = false; });
+    $('password').value = '';
+  }
+}
+$('auth').onsubmit = event => {
+  event.preventDefault();
+  accountAction(() => store.signIn(event.submitter?.value || 'login',
+    $('login').value.trim().toLowerCase(), $('password').value, $('copy').checked));
+};
+$('sync').onclick = () => accountAction(() => store.sync());
+$('logout').onclick = () => accountAction(() => store.signOut());
+$('keep-local').onclick = () => accountAction(() => store.resolve(true));
+$('keep-remote').onclick = () => accountAction(() => store.resolve(false));
+function sync() {
+  $('offline').hidden = navigator.onLine;
+  if (navigator.onLine && !$('edit').open && !document.hidden) store.sync();
+}
+window.addEventListener('online', sync);
+window.addEventListener('offline', sync);
+window.addEventListener('focus', sync);
+document.addEventListener('visibilitychange', sync);
+setInterval(sync, 30000);
+window.addEventListener('storage', event => {
+  if (event.key === 'todo.v4.session' || (!store.account && event.key === 'todo.v4.local')) {
+    const previous = store.account?.name;
+    store.load();
+    replaced(previous === store.account?.name);
+  }
+});
+
+document.addEventListener('keydown', event => {
+  if (document.querySelector('dialog[open]')) return;
+  const typing = event.target.matches('input, textarea, select');
+  const mod = event.ctrlKey || event.metaKey;
+  if (event.key === 'Escape') {
+    menu(false);
+    $('task-input').value = $('search-input').value = ui.query = '';
+    showParsed();
+    repaint();
+  } else if (mod && event.code === 'KeyK') {
+    event.preventDefault();
+    if (ui.view === 'stats') navigate('all');
+    $('search-input').focus();
+  } else if (!typing && event.key === '/') {
+    event.preventDefault();
+    if (ui.view === 'stats') navigate('all');
+    $('task-input').focus();
+  } else if (mod && event.code === 'KeyZ' && (!typing || !event.target.value)) {
+    event.preventDefault();
+    revert();
+  }
+});
+
+theme();
+accountStatus();
+repaint();
+resetForm();
+sync();
+setupFocus(store, message, () => {
+  if (dayKey() !== ui.today) {
+    ui.today = dayKey();
+    repaint();
+  }
+});
+$('focus-task').onclick = () => {
+  $('edit-form').requestSubmit();
+  if (!$('edit').open) {
+    $('focus').click();
+    $('timer-task').value = editing;
+    $('timer-task').dispatchEvent(new Event('change'));
+  }
+};
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('./service-worker.js').then((registration) => {
+  navigator.serviceWorker.register('./service-worker.js').then(registration => {
+    const offer = () => {
+      if (!registration.waiting || !navigator.serviceWorker.controller) return;
+      $('update').hidden = false;
+      $('update').onclick = () => {
+        navigator.serviceWorker.addEventListener('controllerchange', () => location.reload(), { once: true });
+        registration.waiting.postMessage('activate');
+      };
+    };
+    offer();
     registration.addEventListener('updatefound', () => {
-      elements.updateApp.hidden = false;
+      registration.installing?.addEventListener('statechange', offer);
     });
-  });
+  }).catch(() => message('Офлайн-кеш недоступен.'));
 }
-
-elements.updateApp.addEventListener('click', () => window.location.reload());
-
-applyTheme(loadTheme());
-applyAccent(loadAccent());
-updateOnlineStatus();
-render();

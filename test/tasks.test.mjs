@@ -41,7 +41,7 @@ const baseTasks = [
     repeat: 'weekly',
     order: 2,
     createdAt: '2026-07-12T00:00:00.000Z',
-    completedAt: '2026-07-18T12:00:00.000Z',
+    completedAt: '2026-07-18T12:00:00',
   },
 ];
 
@@ -69,7 +69,7 @@ test('toggles, updates, deletes and clears tasks', () => {
 });
 
 test('calculates stats and visible tasks', () => {
-  assert.deepEqual(getStats(baseTasks), {
+  assert.deepEqual(getStats(baseTasks, '2026-07-18'), {
     total: 2,
     completed: 1,
     active: 1,

@@ -1,90 +1,170 @@
-import { DEFAULT_CATEGORIES, normalizeTasks } from './tasks.js';
+import { sanitizeData } from './tasks.js';
 
-export const STORAGE_KEY = 'todo.tasks.v3';
-export const LEGACY_STORAGE_KEY = 'todo.tasks.v2';
-export const THEME_KEY = 'todo.theme.v1';
-export const CATEGORIES_KEY = 'todo.categories.v1';
-export const ACCENT_KEY = 'todo.accent.v1';
+const GUEST = 'todo.v4.local';
+const ACCOUNT = 'todo.v4.session';
 
-export function loadCategories() {
-  const savedCategories = localStorage.getItem(CATEGORIES_KEY);
-
-  if (!savedCategories) {
-    return [...DEFAULT_CATEGORIES];
-  }
-
-  try {
-    const categories = JSON.parse(savedCategories);
-    return Array.isArray(categories) && categories.length > 0
-      ? [...new Set(categories.filter((category) => typeof category === 'string' && category.trim()).map((category) => category.trim()))]
-      : [...DEFAULT_CATEGORIES];
-  } catch {
-    return [...DEFAULT_CATEGORIES];
-  }
+export function read(key, fallback = null) {
+  const raw = localStorage.getItem(key);
+  return raw === null ? fallback : JSON.parse(raw);
 }
 
-export function saveCategories(categories) {
-  localStorage.setItem(CATEGORIES_KEY, JSON.stringify(categories));
+export function write(key, value) {
+  localStorage.setItem(key, JSON.stringify(value));
 }
 
-export function loadTasks(categories = loadCategories()) {
-  const savedTasks = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
-
-  if (!savedTasks) {
-    return [];
-  }
-
-  try {
-    return normalizeTasks(JSON.parse(savedTasks), categories);
-  } catch {
-    return [];
-  }
+function guest() {
+  const current = read(GUEST);
+  if (current) return sanitizeData(current);
+  const old = read('todo.tasks.v3') || read('todo.tasks.v2') || read('todo.tasks.v1') || [];
+  const categories = read('todo.categories.v1', []);
+  return sanitizeData({ tasks: old, categories });
 }
 
-export function saveTasks(tasks) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks));
-}
-
-export function loadTheme() {
-  return localStorage.getItem(THEME_KEY) || 'light';
-}
-
-export function saveTheme(theme) {
-  localStorage.setItem(THEME_KEY, theme);
-}
-
-export function loadAccent() {
-  return localStorage.getItem(ACCENT_KEY) || '#4f46e5';
-}
-
-export function saveAccent(color) {
-  localStorage.setItem(ACCENT_KEY, color);
-}
-
-export function downloadTasks(tasks) {
-  const file = new Blob([JSON.stringify(tasks, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(file);
-  const link = document.createElement('a');
-
-  link.href = url;
-  link.download = `todo-tasks-${new Date().toISOString().slice(0, 10)}.json`;
-  link.click();
-  URL.revokeObjectURL(url);
-}
-
-export function readTasksFile(file, categories) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-
-    reader.addEventListener('load', () => {
-      try {
-        resolve(normalizeTasks(JSON.parse(reader.result), categories));
-      } catch (error) {
-        reject(error);
-      }
-    });
-
-    reader.addEventListener('error', () => reject(reader.error));
-    reader.readAsText(file);
+export async function api(path, method = 'GET', body) {
+  const response = await fetch('./api/' + path, {
+    method, cache: 'no-store', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', 'X-Todo': '1' },
+    body: body && JSON.stringify(body), signal: AbortSignal.timeout(12000),
   });
+  const result = await response.json().catch(() => null);
+  if (!result || !response.ok) {
+    throw Object.assign(new Error(result?.error || 'Для аккаунтов нужен запуск через node server.mjs.'),
+      { status: response.status });
+  }
+  return result;
+}
+
+// A pending upload has a base revision. Only a client that read that revision
+// may replace it. The user chooses explicitly if two devices worked offline.
+export class Workspace {
+  constructor(onReplace, onStatus, request = api, online = () => navigator.onLine) {
+    this.request = request;
+    this.online = online;
+    this.onReplace = onReplace;
+    this.onStatus = onStatus;
+    this.load();
+  }
+
+  load() {
+    clearTimeout(this.timer);
+    this.generation = Symbol();
+    this.account = read(ACCOUNT);
+    this.data = this.account ? sanitizeData(this.account.data) : guest();
+    this.conflict = null;
+    this.busy = false;
+    this.reauth = false;
+    this.status = this.account ? 'Ожидание сети' : 'На этом устройстве';
+  }
+
+  notify(status) {
+    this.status = status;
+    this.onStatus();
+  }
+
+  save(data) {
+    if (this.account) {
+      this.persist({ ...this.account, dirty: true, data });
+      this.notify(this.conflict ? 'Конфликт версий' : 'Есть изменения');
+      this.schedule();
+    } else {
+      write(GUEST, data);
+    }
+    this.data = data;
+  }
+
+  persist(account) {
+    if (this.account && read(ACCOUNT)?.localId !== this.account.localId) {
+      throw new Error('В другой вкладке есть изменения. Обновите страницу.');
+    }
+    account.localId = crypto.randomUUID();
+    write(ACCOUNT, account);
+    this.account = account;
+    this.data = account.data;
+  }
+
+  async signIn(action, name, password, copy) {
+    if (this.account && this.account.name !== name) throw new Error('Выйдите из текущего аккаунта.');
+    const generation = this.generation;
+    await this.request(action, 'POST', { name, password });
+    if (generation !== this.generation) return;
+    if (!this.account) {
+      const remote = await this.request('data');
+      if (generation !== this.generation) return;
+      if (remote.name !== name) throw new Error('Аккаунт изменился.');
+      const seed = action === 'register' && copy && remote.version === 0;
+      const data = seed ? this.data : sanitizeData(remote.data || []);
+      this.persist({ name, data, version: remote.version, dirty: seed });
+      this.onReplace();
+    }
+    this.reauth = false;
+    await this.sync();
+  }
+
+  async signOut() {
+    if (this.busy || this.account?.dirty) throw new Error('Сначала завершите синхронизацию.');
+    const base = this.account;
+    await this.request('logout', 'POST');
+    if (base !== this.account) return;
+    localStorage.removeItem(ACCOUNT);
+    this.load();
+    this.onReplace();
+  }
+
+  schedule() {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.sync(), 600);
+  }
+
+  async sync() {
+    if (!this.account || this.busy || this.conflict || !this.online() || this.reauth) return;
+    this.busy = true;
+    const base = this.account;
+    const generation = this.generation;
+    this.notify('Синхронизация…');
+    try {
+      if (base.dirty) {
+        const { version } = await this.request('data', 'PUT', {
+          name: base.name, version: base.version, data: base.data,
+        });
+        if (generation !== this.generation) return;
+        // Keep edits made while the upload was in flight.
+        this.persist({ ...this.account, version, dirty: this.account !== base });
+        if (this.account.dirty) this.schedule();
+      } else {
+        const remote = await this.request('data');
+        if (generation !== this.generation) return;
+        if (remote.name !== base.name) throw Object.assign(new Error('Войдите заново.'), { status: 401 });
+        if (remote.version !== base.version) {
+          if (this.account !== base) {
+            this.conflict = remote;
+          } else {
+            this.persist({ ...remote, data: sanitizeData(remote.data || []), dirty: false });
+            this.onReplace(true);
+          }
+        }
+      }
+      this.notify(this.conflict ? 'Конфликт версий' : this.account.dirty ? 'Есть изменения' : 'Синхронизировано');
+    } catch (error) {
+      if (generation !== this.generation) return;
+      if (error.status === 409) {
+        const remote = await this.request('data').catch(() => null);
+        if (generation !== this.generation) return;
+        if (remote?.name === base.name) this.conflict = remote;
+      }
+      this.reauth = [401, 403].includes(error.status);
+      this.notify(this.conflict ? 'Конфликт версий' : error.message || 'Нет связи с сервером');
+    } finally {
+      if (generation === this.generation) this.busy = false;
+    }
+  }
+
+  async resolve(useLocal) {
+    const remote = this.conflict;
+    if (!remote) return;
+    const data = useLocal ? this.data : sanitizeData(remote.data || []);
+    this.persist({ data, name: remote.name, version: remote.version, dirty: useLocal });
+    this.conflict = null;
+    this.onReplace();
+    await this.sync();
+  }
 }
