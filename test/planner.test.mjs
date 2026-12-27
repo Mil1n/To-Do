@@ -90,3 +90,14 @@ test('focus timer handles pause, reload and delayed background ticks', () => {
   assert.equal(secondsLeft(resumed, 2000000), 0);
   assert.equal(newTimer('break').remaining, 300);
 });
+
+test('calendar export includes only active deadlines and uses local wall-clock time', async () => {
+  const { calendarFile } = await import('../planner.js');
+  const data = calendarFile([{id:'1', title:'Встреча; A,B\nLine', deadline:'2026-12-29', time:'08:30'},
+    {id:'2',title:'Продукты',deadline:'2026-12-30'},{id:'3',title:'Done',deadline:'2026-12-29',completed:true},
+    {id:'4',title:'No date',deadline:''}], new Date('2026-12-28T07:00:00Z'));
+  assert.match(data,/DTSTART:20261229T083000/);
+  assert.match(data,/DTSTART;VALUE=DATE:20261230/);
+  assert.ok(data.includes('Встреча\\; A\\,B\\nLine'));
+  assert.ok(!data.includes('Done')&&!data.includes('No date'));
+});
