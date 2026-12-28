@@ -101,3 +101,10 @@ test('calendar export includes only active deadlines and uses local wall-clock t
   assert.ok(data.includes('Встреча\\; A\\,B\\nLine'));
   assert.ok(!data.includes('Done')&&!data.includes('No date'));
 });
+
+test('day planning respects estimated duration and timed deadlines',async()=>{
+ const {planDay}=await import('../planner.js');
+ const tasks=[{id:'a',title:'Late today',deadline:'2026-01-02',time:'09:15'},{id:'b',title:'Next',priority:'high'},{id:'c',title:'Done',completed:true}];
+ const plan=planDay(tasks,'2026-01-02','09:00',60,{a:20,b:30});
+ assert.deepEqual(plan.blocks.map(b=>b.task.id),['b']);assert.equal(plan.remaining,30);assert.equal(plan.omitted.length,1);
+});
