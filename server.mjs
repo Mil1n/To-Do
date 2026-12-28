@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { sanitizeData } from './tasks.js';
+import { STUDIO_VERSION } from './studio-state.js';
 
 const derive = promisify(scrypt);
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -17,6 +18,10 @@ const assets = new Set([
   'index.html', 'styles.css', 'icon.svg', 'landscape.svg', 'manifest.webmanifest',
   'service-worker.js', 'main.js', 'planner.js', 'focus.js', 'tasks.js',
   'storage.js', 'render.js', 'icons.js',
+  'studio-state.js', 'studio-shell.js', 'studio-shell.css',
+  'studio-board.js', 'studio-board.css', 'studio-week.js', 'studio-week.css',
+  'studio-projects.js', 'studio-projects.css', 'studio-templates.js', 'studio-templates.css',
+  'studio-review.js', 'studio-review.css',
 ]);
 const mime = {
   html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8',
@@ -135,7 +140,7 @@ export function createApp(filename, publicOrigin = '') {
     if (route === 'GET /api/data') {
       const { name, version, payload } = db.prepare('SELECT name, version, payload FROM users WHERE name = ?')
         .get(session.name);
-      return reply({ name, version, data: JSON.parse(payload) });
+      return reply({ name, version, data: JSON.parse(payload), studioVersion: STUDIO_VERSION });
     }
     if (route === 'PUT /api/data') {
       const { name, version, data } = await parseBody(req, bodyLimit);
@@ -145,7 +150,18 @@ export function createApp(filename, publicOrigin = '') {
       }
       let payload;
       try {
-        payload = JSON.stringify(sanitizeData(data));
+        let candidate = data;
+        // An older client can still edit tasks. It must not erase newly
+        // introduced Studio metadata just because it never received that field.
+        // The conditional revision update below still rejects stale writes.
+        if (!Object.hasOwn(data, 'studio')) {
+          const prior = db.prepare('SELECT version,payload FROM users WHERE name=?').get(name);
+          if (prior?.version === version && prior.payload) {
+            const previous = JSON.parse(prior.payload);
+            if (previous?.studio !== undefined) candidate = { ...data, studio: previous.studio };
+          }
+        }
+        payload = JSON.stringify(sanitizeData(candidate));
       } catch {
         throw error(400, 'Некорректный формат данных.');
       }
@@ -153,7 +169,7 @@ export function createApp(filename, publicOrigin = '') {
       const updated = db.prepare('UPDATE users SET payload = ?, version = version + 1 WHERE name = ? AND version = ?')
         .run(payload, name, version);
       if (!updated.changes) throw error(409, 'Список изменился на другом устройстве.');
-      return reply({ version: version + 1 });
+      return reply({ version: version + 1, studioVersion: STUDIO_VERSION });
     }
     throw error(404, 'Нет такого запроса.');
   }

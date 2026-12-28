@@ -1,11 +1,14 @@
 {
   "name": "milin-todo",
-  "version": "3.0.0",
+  "version": "3.3.0",
   "private": true,
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "check": "for file in *.js *.mjs; do node --check \"$file\" || exit 1; done && npm test"
   },
-  "engines": { "node": ">=24" }
+  "engines": {
+    "node": ">=24"
+  }
 }
